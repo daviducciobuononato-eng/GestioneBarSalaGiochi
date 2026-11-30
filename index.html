@@ -37,7 +37,7 @@ input,select,textarea{font:inherit;padding:10px;border:1px solid var(--ln);borde
 <script type="module">
 import {initializeApp} from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import {getAuth,onAuthStateChanged,signInWithEmailAndPassword,createUserWithEmailAndPassword,signOut,updatePassword} from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
-import {getFirestore,collection,doc,getDoc,getDocs,setDoc,deleteDoc,onSnapshot,query,where,orderBy,limit,writeBatch} from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+import {getFirestore,collection,doc,getDoc,getDocs,setDoc,deleteDoc,onSnapshot,query,where,orderBy,writeBatch} from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 import {firebaseConfig} from './firebase-config.js';
 
 const app=initializeApp(firebaseConfig),auth=getAuth(app),db=getFirestore(app);
@@ -52,6 +52,7 @@ RN={prop:'Proprietario',resp:'Responsabile',dip:'Dipendente'},
 PM={fondo:['prop','resp'],chiudi:['prop','resp'],catalogo:['prop','resp'],storico:['prop','resp'],utenti:['prop'],clienti:['prop','resp','dip']};
 
 let S={users:[],cats:[],prods:[],ses:[],sales:[],mov:[],audit:[],clienti:[],bet_mov:[],bet_ses:[]},me=null,tab='v',cat=null,cart={},pin='',idle,msg='',F={s:'',o:'',t:'',p:'',d:'',hideBetClients:false,sBet:'',sBetRaw:''};
+let auditLimitBar=200, auditLimitBet=200, auditSearchBar='', auditSearchBet='';
 let isTestMode=false;
 let activeModule=null;
 let renderScheduled=false;
@@ -142,7 +143,6 @@ async function deleteCustomerCascade(clientObj, sezione = null){
   const targetNorm = normName(clientObj.nome);
   const targetTipo = sezione || clientObj.tipo || 'bar';
 
-  // Elimina SOLO i clienti appartenenti alla specifica sezione (bar oppure bet)
   const existingInDb = (S.clienti || []).filter(x => {
     const xTipo = x.tipo || 'bar';
     return normName(x.nome) === targetNorm && xTipo === targetTipo;
@@ -151,7 +151,6 @@ async function deleteCustomerCascade(clientObj, sezione = null){
     await removeDoc('clienti', c.id);
   }
 
-  // Se è un cliente scommesse, elimina anche i movimenti scommesse collegati
   if(targetTipo === 'bet'){
     const relatedBetMovs = (S.bet_mov || []).filter(m => m.cliente && normName(m.cliente) === targetNorm);
     for(const m of relatedBetMovs){
@@ -159,7 +158,7 @@ async function deleteCustomerCascade(clientObj, sezione = null){
     }
   }
 
-  log(`Cliente ${targetTipo.toUpperCase()} eliminato`, 'cliente', clientObj.nome);
+  log(`Cliente ${targetTipo.toUpperCase()} eliminato`, 'cliente', clientObj.nome, targetTipo);
   toast(`Cliente ${clientObj.nome} (${targetTipo === 'bet' ? 'Scommesse' : 'Bar'}) eliminato`);
 }
 
@@ -219,7 +218,10 @@ function start(){
       merge();
     }
   });
-  if(can('storico')) L('audit',query(collection(db, C.audit),orderBy('t','desc'),limit(250)));
+  // Carica TUTTO il registro attività senza limite di 250 record così nessuna data viene tagliata
+  if(can('storico') || isBetUser()) {
+    L('audit', query(collection(db, C.audit), orderBy('t', 'desc')));
+  }
 }
 
 function stop(){
@@ -244,10 +246,32 @@ let LI=0;const nid=()=>LI=Math.max(LI+1,Date.now()*100+Math.floor(Math.random()*
 const tn=id=>'#'+(S.ses.findIndex(x=>String(x.id)===String(id))+1);
 const tnBet=id=>'#'+((S.bet_ses||[]).findIndex(x=>String(x.id)===String(id))+1);
 const vn=id=>{const a=S.sales.find(x=>String(x.id)===String(id));return'#'+S.sales.filter(x=>String(x.s)===String(a?.s)&&x.id<=id).length};
-const log=(az,ent,det)=>{
-  const aObj = {id:nid('a'),u:me?.id,n:me?.nome||'sistema',az,ent,det,t:Date.now()};
+
+// Registra esplicitamente a quale sezione appartiene ogni attività (bar, bet o system)
+const log=(az,ent,det,mod=null)=>{
+  const modulo = mod || activeModule || 'system';
+  const aObj = {id:nid('a'),u:me?.id,n:me?.nome||'sistema',az,ent,det,mod:modulo,t:Date.now()};
   saveDoc('audit', aObj);
 };
+
+// Classifica con precisione anche i vecchi record storici privi del campo "mod"
+function getAuditSection(a){
+  if (a.mod === 'bet' || a.mod === 'bar' || a.mod === 'system') return a.mod;
+  const text = `${a.az || ''} ${a.ent || ''} ${a.det || ''}`.toLowerCase();
+  if (
+    text.includes('scommess') ||
+    text.includes('cassa_bet') ||
+    text.includes('turno_bet') ||
+    text.includes('turni_bet') ||
+    text.includes('cliente bet')
+  ) {
+    return 'bet';
+  }
+  if (a.az === 'Accesso' || a.az === 'Cambio PIN' || a.az === 'Nuovo utente' || a.az === 'Utente riattivato' || a.az === 'Utente disattivato') {
+    return 'system';
+  }
+  return 'bar';
+}
 
 const LIST=`Bevande|Campari Soda:150,Cedrata San Pellegrino:150,Cocktail San Pellegrino:150,Kinley Lemon Taste:150,Yoga succo ACE:150,Yoga succo pera:150,Yoga succo albicocca:150,Yoga succo ananas:150,Estathé limone:200,Estathé pesca:200,Coca-Cola normale:150,Coca-Cola Zero:150,Coca-Cola Zero Zero:150,Red Bull:200,Peroni:150,Corona:250,Heineken:200,Bjorne Beer (la birra dell’orso):300,Tennent’s:300,Peroni Chill Lemon:150,Tuborg:150
 Snack|Lupini:100,Ceci tostati:100,Misto salato:100,Olive piccanti:100,Olive:100,Arachidi salate:100,Fave tostate:100,Lupini piccanti:100
@@ -281,7 +305,7 @@ async function authFlow(u){
     activeModule=null;
   }
   start();
-  log('Accesso','utente',me.nome);
+  log('Accesso','utente',me.nome,'system');
   scheduleRender();
 }
 
@@ -315,7 +339,7 @@ async function newUser(nome,ruolo,p){
     await signOut(a2);
     const uObj = {id:c.user.uid,nome,ruolo,att:1,email};
     saveDoc('users', uObj);
-    log('Nuovo utente','utente',`${nome} (${RN[ruolo]})`);
+    log('Nuovo utente','utente',`${nome} (${RN[ruolo]})`,'system');
     scheduleRender();
   }catch(e){alert('Errore: '+(e.code||e.message));return false}
 }
@@ -323,7 +347,7 @@ async function newUser(nome,ruolo,p){
 function cambioPin(){
   form('Cambia il tuo PIN',[{l:'Nuovo PIN (4–6 cifre)',k:'p',m:'numeric'}],async v=>{
     if(!/^\d{4,6}$/.test(v.p)){alert('PIN di 4–6 cifre');return false}
-    try{await updatePassword(auth.currentUser,pw(v.p));log('Cambio PIN','utente',me.nome);toast('PIN aggiornato')}catch(e){alert('Esci e rientra, poi riprova ('+(e.code||e.message)+')');return false}
+    try{await updatePassword(auth.currentUser,pw(v.p));log('Cambio PIN','utente',me.nome,'system');toast('PIN aggiornato')}catch(e){alert('Esci e rientra, poi riprova ('+(e.code||e.message)+')');return false}
   })
 }
 
@@ -353,7 +377,7 @@ function vendita(m,s){
         if (v.c === 'NEW' || (!v.c && v.new_name)) {
           if (!v.new_name) { alert('Inserisci il nome del nuovo cliente.'); return false; }
           cli = { id: nid('cli'), nome: v.new_name.trim(), tel: v.new_tel || '', sospeso: 0, storico: [], tipo: 'bar' };
-          log('Nuovo cliente', 'cliente', v.new_name.trim());
+          log('Nuovo cliente', 'cliente', v.new_name.trim(), 'bar');
         } else if (v.c) {
           cli = S.clienti.find(x => String(x.id) === String(v.c));
         }
@@ -379,12 +403,12 @@ function vendita(m,s){
         });
 
         saveDoc('clienti', cli);
-        log('Vendita Sospesa', cli.nome, `${eur(T)} - ${v.m || 'Sospeso'}`);
+        log('Vendita Sospesa', cli.nome, `${eur(T)} - ${v.m || 'Sospeso'}`, 'bar');
         cart = {};
         toast(`Segnati ${eur(T)} in sospeso a ${cli.nome}`);
       });
     }},'A SOSPESO'),
-    E('button',{class:'b',onclick:()=>{const items=ids.map(i=>{const p=S.prods.find(x=>String(x.id)==String(i));return{pid:p.id,n:p.nome,p:p.p,q:cart[i]}}),n=nid('s'),rc=par(r.value);const sObj={id:n,s:s.id,op:me.id,opn:me.nome,t:Date.now(),tot:T,items,cash:rc||null};saveDoc('sales', sObj);log('Vendita','vendita '+vn(n),eur(T));cart={};toast(`Vendita ${vn(n)} registrata: ${eur(T)}${rc>=T?' · resto '+eur(rc-T):''}`)}},'INCASSA CONTANTI')
+    E('button',{class:'b',onclick:()=>{const items=ids.map(i=>{const p=S.prods.find(x=>String(x.id)==String(i));return{pid:p.id,n:p.nome,p:p.p,q:cart[i]}}),n=nid('s'),rc=par(r.value);const sObj={id:n,s:s.id,op:me.id,opn:me.nome,t:Date.now(),tot:T,items,cash:rc||null};saveDoc('sales', sObj);log('Vendita','vendita '+vn(n),eur(T),'bar');cart={};toast(`Vendita ${vn(n)} registrata: ${eur(T)}${rc>=T?' · resto '+eur(rc-T):''}`)}},'INCASSA CONTANTI')
   ))}
  m.append(cd)}
 
@@ -555,7 +579,7 @@ function login(){
   const p=E('div',{class:'pad'});[1,2,3,4,5,6,7,8,9,'⌫',0,'OK'].forEach(k=>p.append(E('button',{onclick:()=>{if(k==='⌫')pin=pin.slice(0,-1);else if(k==='OK'){if(pin.length<4){msg='PIN di 4–6 cifre';return scheduleRender()}signInWithEmailAndPassword(auth,sel.email,pw(pin)).catch(e=>{msg=e.code==='auth/too-many-requests'?'Troppi tentativi, riprova tra poco':'PIN errato';pin='';scheduleRender()});return}else if(pin.length<6)pin+=k;scheduleRender()}},k)));
   d.append(p,E('button',{class:'b g s',onclick:()=>{sel=null;pin='';scheduleRender()}},'← Cambia utente'));return d
 }
-function apri(){form('Apri turno',[{l:'Fondo cassa iniziale (€)',k:'f',m:'decimal',v:'100,00'}],v=>{const f=par(v.f);if(f<0)return false;const s={id:nid('t'),da:me.id,dan:me.nome,ap:Date.now(),fondo:f,ch:null};saveDoc('ses', s);log('Apertura turno','turno '+tn(s.id),'Fondo '+eur(f));toast('Turno aperto con fondo '+eur(f))})}
+function apri(){form('Apri turno',[{l:'Fondo cassa iniziale (€)',k:'f',m:'decimal',v:'100,00'}],v=>{const f=par(v.f);if(f<0)return false;const s={id:nid('t'),da:me.id,dan:me.nome,ap:Date.now(),fondo:f,ch:null};saveDoc('ses', s);log('Apertura turno','turno '+tn(s.id),'Fondo '+eur(f),'bar');toast('Turno aperto con fondo '+eur(f))})}
 
 function turno(m,s){
   if(!s){m.append(E('div',{class:'cd mu'},'Nessun turno aperto.',can('fondo')&&E('div',{},E('button',{class:'b',style:'margin-top:8px',onclick:apri},'Apri turno'))));return}
@@ -623,7 +647,7 @@ async function modificaMovimentoCliente(c, st) {
     st.nota = v.m ? v.m.trim() : '';
 
     saveDoc('clienti', c);
-    log('Modifica movimento cliente', c.nome, `${st.tipo}: da ${eur(oldImp)} a ${eur(newImp)}`);
+    log('Modifica movimento cliente', c.nome, `${st.tipo}: da ${eur(oldImp)} a ${eur(newImp)}`, 'bar');
     toast('Movimento aggiornato nel cliente e nel turno');
   });
 }
@@ -641,7 +665,7 @@ function modificaNomeClienteBar(c){
     }
 
     await renameCustomerCascade(oldName, newName, 'bar');
-    log('Modifica nome cliente bar', oldName, `Nuovo nome: ${newName}`);
+    log('Modifica nome cliente bar', oldName, `Nuovo nome: ${newName}`, 'bar');
     toast('Nome cliente bar aggiornato a cascata');
   });
 }
@@ -676,7 +700,6 @@ async function recuperaClientiBarDaStorico(){
       return recovered.get(n);
     };
 
-    // 1. Scansiona vendite a sospeso
     salesSnap.docs.forEach(d => {
       const s = d.data();
       if (s.sospesoCliente) {
@@ -699,7 +722,6 @@ async function recuperaClientiBarDaStorico(){
       }
     });
 
-    // 2. Scansiona audit per debiti manuali aggiunti
     auditSnap.docs.forEach(d => {
       const a = d.data();
       if (a.az === 'Aggiunto debito' && a.ent) {
@@ -725,7 +747,6 @@ async function recuperaClientiBarDaStorico(){
       }
     });
 
-    // 3. Sottrai eventuali incassi saldo registrati nei movimenti cassa
     movSnap.docs.forEach(d => {
       const m = d.data();
       if (m.tipo === 'entrata' && m.motivo && m.motivo.toLowerCase().includes('incasso saldo/pagamento:')) {
@@ -774,7 +795,7 @@ async function recuperaClientiBarDaStorico(){
             tipo: 'bar'
           };
           saveDoc('clienti', newCli);
-          log('Cliente Bar recuperato', item.nome, `Saldo ripristinato: ${eur(item.sospeso)}`);
+          log('Cliente Bar recuperato', item.nome, `Saldo ripristinato: ${eur(item.sospeso)}`, 'bar');
           e.target.disabled = true;
           e.target.textContent = '✅ Ripristinato';
           toast(`Cliente ${item.nome} ripristinato!`);
@@ -807,7 +828,7 @@ function clienti(m,s){
           if(!v.n || !v.n.trim()){alert('Nome obbligatorio');return false}
           const name = v.n.trim();
           const c={id:nid('cli'),nome:name,tel:v.t||'',sospeso:0,storico:[],tipo:'bar'};
-          saveDoc('clienti', c);log('Nuovo cliente','cliente',name);toast('Cliente creato');
+          saveDoc('clienti', c);log('Nuovo cliente','cliente',name,'bar');toast('Cliente creato');
         })
       }},'+ Nuovo Cliente'),
       E('button',{class:'b g',style:'flex:1',onclick:recuperaClientiBarDaStorico},'🔍 Recupera Debiti da Storico')
@@ -908,7 +929,7 @@ function clienti(m,s){
                 nota: v.m.trim()
               });
               saveDoc('clienti', c);
-              log('Aggiunto debito',c.nome,`${eur(imp)} - ${v.m.trim()}`);toast('Debito registrato');
+              log('Aggiunto debito',c.nome,`${eur(imp)} - ${v.m.trim()}`,'bar');toast('Debito registrato');
             })
           }},'+ Debito'),
           E('button',{class:'b g s',onclick:()=>{
@@ -950,7 +971,7 @@ function clienti(m,s){
               };
               saveDoc('mov', mObj);
               saveDoc('clienti', c);
-              log('Incassato saldo',c.nome,`${eur(imp)} - ${v.m||'Pagamento'}`);toast('Pagamento e incasso in cassa registrati');
+              log('Incassato saldo',c.nome,`${eur(imp)} - ${v.m||'Pagamento'}`,'bar');toast('Pagamento e incasso in cassa registrati');
             })
           }},'− Salda'),
           E('button',{class:'b g s neg',style:'margin-left:auto',onclick:async ()=>{
@@ -1221,7 +1242,7 @@ function apriModalNuovoClienteBet(){
     }
     const c = { id: nid('cli'), nome: name, tel: v.t || '', sospeso: 0, storico: [], tipo: 'bet' };
     saveDoc('clienti', c);
-    log('Nuovo cliente scommesse', 'cliente', name);
+    log('Nuovo cliente scommesse', 'cliente', name, 'bet');
     toast('Cliente scommesse creato');
   });
 }
@@ -1250,7 +1271,7 @@ function modificaNomeClienteBet(c){
     }
 
     await renameCustomerCascade(oldName, newName, 'bet');
-    log('Modifica nome cliente scommesse', oldName, `Nuovo nome: ${newName}`);
+    log('Modifica nome cliente scommesse', oldName, `Nuovo nome: ${newName}`, 'bet');
     toast('Nome cliente e storico movimenti aggiornati');
   });
 }
@@ -1270,7 +1291,7 @@ function modificaMovimentoBetModal(m){
     m.causale = v.m.trim();
 
     saveDoc('bet_mov', m);
-    log('Modifica movimento scommesse', m.cliente || 'cassa', `Da ${eur(oldImp)} a ${eur(newImp)} – ${v.m.trim()}`);
+    log('Modifica movimento scommesse', m.cliente || 'cassa', `Da ${eur(oldImp)} a ${eur(newImp)} – ${v.m.trim()}`, 'bet');
     toast('Movimento scommesse aggiornato');
   });
 }
@@ -1278,7 +1299,7 @@ function modificaMovimentoBetModal(m){
 async function eliminaMovimentoBet(m){
   if(!confirm(`Sei sicuro di voler eliminare/stornare questa operazione di ${eur(m.imp)} per ${m.cliente}?`)) return;
   await removeDoc('bet_mov', m.id);
-  log('Storno/Eliminazione movimento scommesse', m.cliente || 'cassa', `${eur(m.imp)} – ${m.causale || ''}`);
+  log('Storno/Eliminazione movimento scommesse', m.cliente || 'cassa', `${eur(m.imp)} – ${m.causale || ''}`, 'bet');
   toast('Operazione stornata / eliminata');
 }
 
@@ -1310,7 +1331,7 @@ function movBet(tipo){
       causale: v.m.trim()
     };
     saveDoc('bet_mov', mObj);
-    log('Movimento scommesse ' + tipo, 'cassa_bet', `${eur(i)} – ${v.m.trim()}`);
+    log('Movimento scommesse ' + tipo, 'cassa_bet', `${eur(i)} – ${v.m.trim()}`, 'bet');
     toast(`Movimento di ${tipo} scommesse registrato`);
   });
 }
@@ -1321,7 +1342,7 @@ function apriBet(){
     if (f < 0) return false;
     const s = { id: nid('bt'), da: me.id, dan: me.nome, ap: Date.now(), fondo: f, ch: null };
     saveDoc('bet_ses', s);
-    log('Apertura turno', 'turno ' + tnBet(s.id), 'Fondo ' + eur(f));
+    log('Apertura turno scommesse', 'turno_bet ' + tnBet(s.id), 'Fondo ' + eur(f), 'bet');
     toast('Turno aperto con fondo ' + eur(f));
   });
 }
@@ -1335,7 +1356,7 @@ function fondoModBet(){
   ], v => {
     const f = par(v.f);
     if (f < 0 || !v.m) { alert('Inserisci un importo valido e la motivazione.'); return false; }
-    log('Cambio fondo scommesse', 'turno ' + tnBet(s.id), `${eur(s.fondo)} → ${eur(f)} – ${v.m}`);
+    log('Cambio fondo scommesse', 'turno_bet ' + tnBet(s.id), `${eur(s.fondo)} → ${eur(f)} – ${v.m}`, 'bet');
     s.fondo = f;
     saveDoc('bet_ses', s);
     toast('Fondo cassa scommesse aggiornato');
@@ -1368,7 +1389,7 @@ function chiudiBet(){
       const re = par(r.value);
       Object.assign(s, { ch: Date.now(), chn: me.nome, chiusa: me.id, reale: re, teo: t.teo, diff: re - t.teo, nota: n.value.trim() });
       saveDoc('bet_ses', s);
-      log('Chiusura turno', 'turno ' + tnBet(s.id), `Teorico ${eur(t.teo)}, contato ${eur(re)}, diff ${eur(re - t.teo)}`);
+      log('Chiusura turno scommesse', 'turno_bet ' + tnBet(s.id), `Teorico ${eur(t.teo)}, contato ${eur(re)}, diff ${eur(re - t.teo)}`, 'bet');
       toast('Turno chiuso. Differenza: ' + eur(s.diff));
     }, 'r']
   ]);
@@ -1381,7 +1402,7 @@ async function deleteBetSes(shiftId){
   const movsToDelete = (S.bet_mov || []).filter(x => String(x.s) === String(shiftId));
   for(const mo of movsToDelete) await removeDoc('bet_mov', mo.id);
 
-  log('Eliminato turno scommesse', 'turno_bet #' + tnBet(shiftId), `Turno ID ${shiftId}`);
+  log('Eliminato turno scommesse', 'turno_bet #' + tnBet(shiftId), `Turno ID ${shiftId}`, 'bet');
   toast('Turno scommesse eliminato');
 }
 
@@ -1393,7 +1414,7 @@ async function deleteAllBetSes(){
   for(const id of sesIds) await removeDoc('bet_ses', id);
   for(const id of movIds) await removeDoc('bet_mov', id);
 
-  log('Eliminati tutti i turni scommesse', 'turni_bet', 'Tutti i turni scommesse cancellati');
+  log('Eliminati tutti i turni scommesse', 'turni_bet', 'Tutti i turni scommesse cancellati', 'bet');
   toast('Tutti i turni scommesse sono stati eliminati');
 }
 
@@ -1712,7 +1733,6 @@ function betStoricoView(m){
     m.append(E('div', {class:'cd mu'}, 'Nessun turno scommesse chiuso nello storico.'));
   } else {
     [...closedShifts].reverse().forEach(shift => {
-      const stBet = totBet(shift);
       m.append(
         E('div', {class:'cd'},
           E('div', {class:'row', style:'border:0'},
@@ -1731,14 +1751,37 @@ function betStoricoView(m){
     });
   }
 
+  // Filtra SOLO le operazioni del Registro Scommesse (senza limite di data)
+  const betAuditsAll = [...S.audit]
+    .sort((a,b) => b.t - a.t)
+    .filter(a => getAuditSection(a) === 'bet')
+    .filter(a => {
+      if (!auditSearchBet.trim()) return true;
+      const q = auditSearchBet.trim().toLowerCase();
+      return `${a.az} ${a.ent} ${a.det} ${a.n} ${dt(a.t)}`.toLowerCase().includes(q);
+    });
+
+  const betAuditsVisible = betAuditsAll.slice(0, auditLimitBet);
+
   m.append(
-    E('h3', {style:'margin-top:24px'}, 'Registro Attività Scommesse'),
-    ...[...S.audit].reverse().slice(0,150).filter(a => String(a.ent).includes('bet') || String(a.az).includes('scommess')).map(a =>
+    E('h3', {style:'margin-top:24px'}, `Registro Attività Scommesse (${betAuditsAll.length} totali)`),
+    E('input', {
+      id: 'audit-search-bet',
+      placeholder: '🔍 Cerca nel registro scommesse (cliente, operazione, data, operatore)...',
+      v: auditSearchBet,
+      style: 'margin-bottom:10px',
+      oninput: e => { auditSearchBet = e.target.value; scheduleRender(); }
+    }),
+    ...betAuditsVisible.map(a =>
       E('div', {class:'row sm'},
         E('span', {}, E('b', {}, a.az), ' · ' + a.ent + ' · ' + a.det),
         E('span', {class:'mu'}, a.n + ' · ' + dt(a.t))
       )
-    )
+    ),
+    betAuditsVisible.length < betAuditsAll.length ? E('div', {style:'margin-top:12px;display:flex;gap:8px'},
+      E('button', {class:'b g s', style:'flex:1', onclick: () => { auditLimitBet += 200; scheduleRender(); }}, `Carica altre 200 (mostrate ${betAuditsVisible.length} di ${betAuditsAll.length})`),
+      E('button', {class:'b s', style:'flex:1', onclick: () => { auditLimitBet = betAuditsAll.length; scheduleRender(); }}, `Mostra tutte (${betAuditsAll.length})`)
+    ) : null
   );
 }
 
@@ -1893,7 +1936,7 @@ function apriModalScommessa(tipoOp, preselectedClientId=null) {
       };
 
       saveDoc('bet_mov', mObj);
-      log('Scommessa ' + tipoOp, cliName, `${eur(imp)} – ${causaleFinale}`);
+      log('Scommessa ' + tipoOp, cliName, `${eur(imp)} – ${causaleFinale}`, 'bet');
       toast('Operazione scommesse registrata');
     }]
   ]);
@@ -1912,14 +1955,14 @@ function storno(sale){const q={};sale.items.forEach(i=>q[i.pid]=0);const body=E(
  sale.items.forEach(i=>{const r=i.q-done(sale,i.pid),n=E('span',{},'0');body.append(E('div',{class:'row'},E('span',{},`${i.n} (${eur(i.p)}) · stornabili ${r}`),E('span',{},E('button',{class:'b g s',onclick:()=>{q[i.pid]=Math.max(0,q[i.pid]-1);n.textContent=q[i.pid];upd()}},'−'),' ',n,' ',E('button',{class:'b g s',onclick:()=>{q[i.pid]=Math.min(r,q[i.pid]+1);n.textContent=q[i.pid];upd()}},'+'))))});
  body.append(fl('Motivo (obbligatorio)',mot),note,E('div',{style:'margin-top:8px'},tt));upd();
  modal(`Storna vendita ${vn(sale.id)}`,body,[['Annulla',null,'g'],['Conferma storno',()=>{const it=sale.items.filter(i=>q[i.pid]>0).map(i=>({pid:i.pid,n:i.n,p:i.p,q:q[i.pid]})),imp=it.reduce((a,i)=>a+i.p*i.q,0),mt=mot.value==='Altro'?note.value.trim():mot.value+(note.value.trim()?' – '+note.value.trim():'');if(!imp||!mt){alert('Seleziona almeno un articolo e indica il motivo.');return false}
-  const id=nid('m');const mObj={id,s:sale.s,tipo:'storno',imp,op:me.id,opn:me.nome,t:Date.now(),motivo:mt,rif:sale.id,items:it};saveDoc('mov', mObj);log('Storno','vendita '+vn(sale.id),`${eur(imp)} – ${mt}`);toast('Storno registrato: '+eur(imp))}]])}
+  const id=nid('m');const mObj={id,s:sale.s,tipo:'storno',imp,op:me.id,opn:me.nome,t:Date.now(),motivo:mt,rif:sale.id,items:it};saveDoc('mov', mObj);log('Storno','vendita '+vn(sale.id),`${eur(imp)} – ${mt}`,'bar');toast('Storno registrato: '+eur(imp))}]])}
 
-function mov(tipo){form(tipo==='entrata'?'Entrata manuale':'Uscita manuale',[{l:'Importo (€)',k:'i',m:'decimal'},{l:'Motivo (obbligatorio)',k:'m'}],v=>{const i=par(v.i);if(i<=0||!v.m){alert('Importo e motivo obbligatori');return false}const mObj={id:nid('m'),s:cur().id,tipo,imp:i,op:me.id,opn:me.nome,t:Date.now(),motivo:v.m};saveDoc('mov', mObj);log('Movimento '+tipo,'cassa',`${eur(i)} – ${v.m}`);toast('Movimento registrato')})}
+function mov(tipo){form(tipo==='entrata'?'Entrata manuale':'Uscita manuale',[{l:'Importo (€)',k:'i',m:'decimal'},{l:'Motivo (obbligatorio)',k:'m'}],v=>{const i=par(v.i);if(i<=0||!v.m){alert('Importo e motivo obbligatori');return false}const mObj={id:nid('m'),s:cur().id,tipo,imp:i,op:me.id,opn:me.nome,t:Date.now(),motivo:v.m};saveDoc('mov', mObj);log('Movimento '+tipo,'cassa',`${eur(i)} – ${v.m}`,'bar');toast('Movimento registrato')})}
 
-function fondoMod(){const s=cur();form('Modifica fondo cassa',[{l:'Nuovo fondo (€)',k:'f',m:'decimal',v:(s.fondo/100).toFixed(2).replace('.',',')},{l:'Motivo',k:'m'}],v=>{const f=par(v.f);if(f<0||!v.m){alert('Motivo obbligatorio');return false}log('Cambio fondo','turno '+tn(s.id),`${eur(s.fondo)} → ${eur(f)} – ${v.m}`);s.fondo=f;saveDoc('ses', s);toast('Fondo aggiornato')})}
+function fondoMod(){const s=cur();form('Modifica fondo cassa',[{l:'Nuovo fondo (€)',k:'f',m:'decimal',v:(s.fondo/100).toFixed(2).replace('.',',')},{l:'Motivo',k:'m'}],v=>{const f=par(v.f);if(f<0||!v.m){alert('Motivo obbligatorio');return false}log('Cambio fondo','turno '+tn(s.id),`${eur(s.fondo)} → ${eur(f)} – ${v.m}`,'bar');s.fondo=f;saveDoc('ses', s);toast('Fondo aggiornato')})}
 
 function chiudi(){const s=cur(),t=tot(s),r=E('input',{inputmode:'decimal',placeholder:'0,00'}),n=E('input',{placeholder:'Nota (facoltativa)'}),d=E('b',{});r.oninput=()=>{const x=par(r.value)-t.teo;d.className=x<0?'neg':x>0?'pos':'';d.textContent='Differenza: '+eur(x)};d.textContent='Differenza: –';
- modal('Chiusura cassa',E('div',{},E('div',{class:'row'},'Contante teorico',E('b',{},eur(t.teo))),fl('Contante réellement contato (€)',r),E('div',{style:'margin:8px 0'},d),fl('Nota',n)),[['Annulla',null,'g'],['Chiudi e azzera',()=>{if(!r.value){alert('Inserisci il contante contato');return false}const re=par(r.value);Object.assign(s,{ch:Date.now(),chn:me.nome,chiusa:me.id,reale:re,teo:t.teo,diff:re-t.teo,nota:n.value.trim()});saveDoc('ses', s);log('Chiusura turno','turno '+tn(s.id),`Teorico ${eur(t.teo)}, contato ${eur(re)}, differenza ${eur(re-t.teo)}`);toast('Turno chiuso. Differenza: '+eur(s.diff))},'r']])}
+ modal('Chiusura cassa',E('div',{},E('div',{class:'row'},'Contante teorico',E('b',{},eur(t.teo))),fl('Contante réellement contato (€)',r),E('div',{style:'margin:8px 0'},d),fl('Nota',n)),[['Annulla',null,'g'],['Chiudi e azzera',()=>{if(!r.value){alert('Inserisci il contante contato');return false}const re=par(r.value);Object.assign(s,{ch:Date.now(),chn:me.nome,chiusa:me.id,reale:re,teo:t.teo,diff:re-t.teo,nota:n.value.trim()});saveDoc('ses', s);log('Chiusura turno','turno '+tn(s.id),`Teorico ${eur(t.teo)}, contato ${eur(re)}, differenza ${eur(re-t.teo)}`,'bar');toast('Turno chiuso. Differenza: '+eur(s.diff))},'r']])}
 function csv(rows){return'\ufeff'+rows.map(r=>r.map(c=>'"'+String(c??'').replace(/"/g,'""')+'"').join(';')).join('\n')}
 
 async function dl(name,data){try{const d=await window.claude?.use('downloads');if(d){await d.save({filename:name,data});return}}catch(e){if(e?.code==='declined')return}modal('Esporta CSV (copia il testo)',E('textarea',{rows:10},data),[['Chiudi',null,'g']])}
@@ -1933,7 +1976,7 @@ async function deleteSes(shiftId){
  for(const sa of salesToDelete) await removeDoc('sales', sa.id);
  for(const mo of movToDelete) await removeDoc('mov', mo.id);
 
- log('Eliminato turno', 'turno #' + tn(shiftId), `Turno ID ${shiftId}`);
+ log('Eliminato turno', 'turno #' + tn(shiftId), `Turno ID ${shiftId}`, 'bar');
  toast('Turno eliminato');
 }
 
@@ -1947,7 +1990,7 @@ async function deleteAllSes(){
  for(const id of salesIds) await removeDoc('sales', id);
  for(const id of movIds) await removeDoc('mov', id);
 
- log('Eliminati tutti i turni', 'turni', 'Tutti i turni cancellati');
+ log('Eliminati tutti i turni', 'turni', 'Tutti i turni cancellati', 'bar');
  toast('Tutti i turni sono stati eliminati');
 }
 
@@ -2001,14 +2044,43 @@ function storico(m){
  if(!F.s&&S.ses.length)F.s=S.ses[S.ses.length-1].id;const ss=F.s?[+F.s]:[];loadSes(+F.s);ss.forEach(id=>m.append(E('div',{class:'mu sm'},'Turno '+tn(id)),ops(id,{...F,ro:1})));
  const ex=[['Turno','Tipo','Id','Data','Operatore','Importo €','Motivo','Dettaglio']];S.ses.forEach(s=>{S.sales.filter(x=>String(x.s)===String(s.id)).forEach(x=>ex.push([tn(s.id),'vendita',vn(x.id),dt(x.t),x.opn,x.tot/100,'',x.items.map(i=>i.q+'x '+i.n).join(', ')]));S.mov.filter(x=>String(x.s)===String(s.id)).forEach(x=>ex.push([tn(s.id),x.tipo,vn(x.id),dt(x.t),x.opn,x.imp/100,x.motivo,(x.items||[]).map(i=>i.q+'x '+i.n).join(', ')||'rif. '+vn(x.rif)]))});
  m.append(E('button',{class:'b g',onclick:()=>dl('operazioni.csv',csv(ex))},'⬇ Esporta operazioni CSV'),' ',E('button',{class:'b g',onclick:()=>dl('turni.csv',csv([['Turno','Apertura','Aperto da','Fondo','Teorico','Contato','Differenza','Chiusura','Chiuso da','Nota'],...S.ses.map(s=>[tn(s.id),dt(s.ap),s.dan,s.fondo/100,s.teo!=null?s.teo/100:tot(s).teo/100,s.reale!=null?s.reale/100:'',s.diff!=null?s.diff/100:'',s.ch?dt(s.ch):'',s.chn||'',s.nota||''])]))},'⬇ Esporta turni CSV'));
- m.append(E('h3',{},'Registro attività'),...[...S.audit].reverse().slice(0,150).filter(a=>!F.o||String(a.u)===String(F.o)).map(a=>E('div',{class:'row sm'},E('span',{},E('b',{},a.az),' · '+a.ent+' · '+a.det),E('span',{class:'mu'},a.n+' · '+dt(a.t)))))}
+
+ // Filtra SOLO le operazioni Bar (senza limite di data)
+ const barAuditsAll = [...S.audit]
+   .sort((a,b) => b.t - a.t)
+   .filter(a => getAuditSection(a) === 'bar')
+   .filter(a => !F.o || String(a.u) === String(F.o))
+   .filter(a => {
+     if (!auditSearchBar.trim()) return true;
+     const q = auditSearchBar.trim().toLowerCase();
+     return `${a.az} ${a.ent} ${a.det} ${a.n} ${dt(a.t)}`.toLowerCase().includes(q);
+   });
+
+ const barAuditsVisible = barAuditsAll.slice(0, auditLimitBar);
+
+ m.append(
+   E('h3',{style:'margin-top:24px'},`Registro attività Bar (${barAuditsAll.length} totali)`),
+   E('input', {
+     id: 'audit-search-bar',
+     placeholder: '🔍 Cerca nel registro attività Bar (cliente, operazione, data, operatore)...',
+     v: auditSearchBar,
+     style: 'margin-bottom:10px',
+     oninput: e => { auditSearchBar = e.target.value; scheduleRender(); }
+   }),
+   ...barAuditsVisible.map(a=>E('div',{class:'row sm'},E('span',{},E('b',{},a.az),' · '+a.ent+' · '+a.det),E('span',{class:'mu'},a.n+' · '+dt(a.t)))),
+   barAuditsVisible.length < barAuditsAll.length ? E('div', {style:'margin-top:12px;display:flex;gap:8px'},
+     E('button', {class:'b g s', style:'flex:1', onclick: () => { auditLimitBar += 200; scheduleRender(); }}, `Carica altre 200 (mostrate ${barAuditsVisible.length} di ${barAuditsAll.length})`),
+     E('button', {class:'b s', style:'flex:1', onclick: () => { auditLimitBar = barAuditsAll.length; scheduleRender(); }}, `Mostra tutte (${barAuditsAll.length})`)
+   ) : null
+ );
+}
 
 function admin(m){
- m.append(E('h3',{},'Catalogo'),E('div',{class:'f'},E('button',{class:'b g',onclick:()=>form('Nuova categoria',[{l:'Nome',k:'n'}],v=>{if(!v.n)return false;const cObj={id:nid('c'),nome:v.n,att:1};saveDoc('cats', cObj);log('Nuova categoria','categoria',v.n)})},'+ Categoria'),E('button',{class:'b g',onclick:()=>form('Nuovo prodotto',[{l:'Categoria',k:'c',o:[...S.cats].sort((a,b)=>a.nome.localeCompare(b.nome,'it',{sensitivity:'base'})).map(c=>[c.id,c.nome]),v:cat},{l:'Nome',k:'n'},{l:'Prezzo (€)',k:'p',m:'decimal'}],v=>{if(!v.n||par(v.p)<=0)return false;const pObj={id:nid('p'),c:+v.c,nome:v.n,p:par(v.p),att:1};saveDoc('prods', pObj);log('Nuovo prodotto','prodotto',`${v.n} ${eur(par(v.p))}`)})},'+ Prodotto')));
+ m.append(E('h3',{},'Catalogo'),E('div',{class:'f'},E('button',{class:'b g',onclick:()=>form('Nuova categoria',[{l:'Nome',k:'n'}],v=>{if(!v.n)return false;const cObj={id:nid('c'),nome:v.n,att:1};saveDoc('cats', cObj);log('Nuova categoria','categoria',v.n,'bar')})},'+ Categoria'),E('button',{class:'b g',onclick:()=>form('Nuovo prodotto',[{l:'Categoria',k:'c',o:[...S.cats].sort((a,b)=>a.nome.localeCompare(b.nome,'it',{sensitivity:'base'})).map(c=>[c.id,c.nome]),v:cat},{l:'Nome',k:'n'},{l:'Prezzo (€)',k:'p',m:'decimal'}],v=>{if(!v.n||par(v.p)<=0)return false;const pObj={id:nid('p'),c:+v.c,nome:v.n,p:par(v.p),att:1};saveDoc('prods', pObj);log('Nuovo prodotto','prodotto',`${v.n} ${eur(par(v.p))}`,'bar')})},'+ Prodotto')));
  S.cats.sort((a,b)=>a.nome.localeCompare(b.nome,'it',{sensitivity:'base'})).forEach(c=>{
   const catProds=S.prods.filter(p=>String(p.c)===String(c.id)).sort((a,b)=>a.nome.localeCompare(b.nome,'it',{sensitivity:'base'}));
   const d=E('div',{class:'cd'},E('b',{},c.nome+(c.att?'':' (disattiva)')));
-  d.append(E('div',{class:'f'},E('button',{class:'b g s',onclick:()=>{c.att=c.att?0:1;saveDoc('cats', c);log(c.att?'Categoria riattivata':'Categoria disattivata','categoria',c.nome)}},c.att?'Disattiva categoria':'Riattiva categoria')));
+  d.append(E('div',{class:'f'},E('button',{class:'b g s',onclick:()=>{c.att=c.att?0:1;saveDoc('cats', c);log(c.att?'Categoria riattivata':'Categoria disattivata','categoria',c.nome,'bar')}},c.att?'Disattiva categoria':'Riattiva categoria')));
   catProds.forEach(p=>{
    d.append(E('div',{class:'row'},
     E('span',{},p.nome+' · '+eur(p.p)+(p.att?'':' (disattivo)')),
@@ -2016,11 +2088,11 @@ function admin(m){
      E('button',{class:'b g s',onclick:()=>{
       form('Modifica prodotto',[{l:'Nome',k:'n',v:p.nome},{l:'Prezzo (€)',k:'p',m:'decimal',v:(p.p/100).toFixed(2).replace('.',',')}],v=>{
        if(!v.n||par(v.p)<=0)return false;
-       p.nome=v.n;p.p=par(v.p);saveDoc('prods', p);log('Modifica prodotto','prodotto',`${v.n} ${eur(p.p)}`);
+       p.nome=v.n;p.p=par(v.p);saveDoc('prods', p);log('Modifica prodotto','prodotto',`${v.n} ${eur(p.p)}`,'bar');
       })
      }},'Modifica'),
      ' ',
-     E('button',{class:'b g s',onclick:()=>{p.att=p.att?0:1;saveDoc('prods', p);log(p.att?'Prodotto riattivato':'Prodotto disattivato','prodotto',p.nome)}},p.att?'Disattiva':'Riattiva')
+     E('button',{class:'b g s',onclick:()=>{p.att=p.att?0:1;saveDoc('prods', p);log(p.att?'Prodotto riattivato':'Prodotto disattivato','prodotto',p.nome,'bar')}},p.att?'Disattiva':'Riattiva')
     )
    ))
   });
@@ -2037,7 +2109,7 @@ function admin(m){
    ...S.users.map(u=>E('div',{class:'cd'},
     E('div',{class:'row',style:'border:0'},
      E('b',{},u.nome+' ('+RN[u.ruolo]+')'+(u.att?'':' (disattivo)')),
-     u.id!==me.id?E('button',{class:'b g s',onclick:()=>{u.att=u.att?0:1;saveDoc('users', u);log(u.att?'Utente riattivato':'Utente disattivato','utente',u.nome)}},u.att?'Disattiva':'Riattiva'):null
+     u.id!==me.id?E('button',{class:'b g s',onclick:()=>{u.att=u.att?0:1;saveDoc('users', u);log(u.att?'Utente riattivato':'Utente disattivato','utente',u.nome,'system')}},u.att?'Disattiva':'Riattiva'):null
     )
    ))
   )
