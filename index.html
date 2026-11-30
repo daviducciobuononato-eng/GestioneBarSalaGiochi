@@ -115,40 +115,52 @@ async function renameCustomerCascade(oldName, newName, tipo = 'bet'){
     await saveDoc('clienti', targetClient);
   }
 
-  const betMovsToUpdate = (S.bet_mov || []).filter(m => m.cliente && normName(m.cliente) === oldNorm);
-  for(const m of betMovsToUpdate){
-    m.cliente = newTrim;
-    await saveDoc('bet_mov', m);
+  if(tipo === 'bet' || tipo === 'all'){
+    const betMovsToUpdate = (S.bet_mov || []).filter(m => m.cliente && normName(m.cliente) === oldNorm);
+    for(const m of betMovsToUpdate){
+      m.cliente = newTrim;
+      await saveDoc('bet_mov', m);
+    }
   }
 
-  const salesToUpdate = (S.sales || []).filter(s => s.sospesoCliente && normName(s.sospesoCliente) === oldNorm);
-  for(const s of salesToUpdate){
-    s.sospesoCliente = newTrim;
-    await saveDoc('sales', s);
-  }
+  if(tipo === 'bar' || tipo === 'all'){
+    const salesToUpdate = (S.sales || []).filter(s => s.sospesoCliente && normName(s.sospesoCliente) === oldNorm);
+    for(const s of salesToUpdate){
+      s.sospesoCliente = newTrim;
+      await saveDoc('sales', s);
+    }
 
-  const movsToUpdate = (S.mov || []).filter(m => m.motivo && normName(m.motivo).includes(oldNorm));
-  for(const m of movsToUpdate){
-    m.motivo = m.motivo.replace(new RegExp(oldName, 'gi'), newTrim);
-    await saveDoc('mov', m);
+    const movsToUpdate = (S.mov || []).filter(m => m.motivo && normName(m.motivo).includes(oldNorm));
+    for(const m of movsToUpdate){
+      m.motivo = m.motivo.replace(new RegExp(oldName, 'gi'), newTrim);
+      await saveDoc('mov', m);
+    }
   }
 }
 
-async function deleteCustomerCascade(clientObj){
+async function deleteCustomerCascade(clientObj, sezione = null){
   const targetNorm = normName(clientObj.nome);
+  const targetTipo = sezione || clientObj.tipo || 'bar';
 
-  const existingInDb = (S.clienti || []).filter(x => normName(x.nome) === targetNorm);
+  // Elimina SOLO i clienti appartenenti alla specifica sezione (bar oppure bet)
+  const existingInDb = (S.clienti || []).filter(x => {
+    const xTipo = x.tipo || 'bar';
+    return normName(x.nome) === targetNorm && xTipo === targetTipo;
+  });
   for(const c of existingInDb){
     await removeDoc('clienti', c.id);
   }
 
-  const relatedBetMovs = (S.bet_mov || []).filter(m => m.cliente && normName(m.cliente) === targetNorm);
-  for(const m of relatedBetMovs){
-    await removeDoc('bet_mov', m.id);
+  // Se è un cliente scommesse, elimina anche i movimenti scommesse collegati
+  if(targetTipo === 'bet'){
+    const relatedBetMovs = (S.bet_mov || []).filter(m => m.cliente && normName(m.cliente) === targetNorm);
+    for(const m of relatedBetMovs){
+      await removeDoc('bet_mov', m.id);
+    }
   }
 
-  log('Cliente eliminato con storico', 'cliente', clientObj.nome);
-  toast(`Cliente ${clientObj.nome} eliminato definitivamente`);
+  log(`Cliente ${targetTipo.toUpperCase()} eliminato`, 'cliente', clientObj.nome);
+  toast(`Cliente ${clientObj.nome} (${targetTipo === 'bet' ? 'Scommesse' : 'Bar'}) eliminato`);
 }
 
 function merge(){for(const k of['sales','mov']){S[k]=[...part[k].hist,...part[k].cur].sort(cmp)}}
@@ -207,7 +219,7 @@ function start(){
       merge();
     }
   });
-  if(can('storico')) L('audit',query(collection(db, C.audit),orderBy('t','desc'),limit(150)));
+  if(can('storico')) L('audit',query(collection(db, C.audit),orderBy('t','desc'),limit(250)));
 }
 
 function stop(){
@@ -634,6 +646,148 @@ function modificaNomeClienteBar(c){
   });
 }
 
+async function recuperaClientiBarDaStorico(){
+  const C = getCOL();
+  toast('Scansione storico in corso...');
+  try {
+    const [salesSnap, movSnap, auditSnap] = await Promise.all([
+      getDocs(collection(db, C.sales)),
+      getDocs(collection(db, C.mov)),
+      getDocs(collection(db, C.audit))
+    ]);
+
+    const existingBarNorm = new Set(
+      S.clienti.filter(x => x.tipo !== 'bet').map(x => normName(x.nome))
+    );
+
+    const recovered = new Map();
+
+    const ensureEntry = (rawName) => {
+      const n = normName(rawName);
+      if (!n || existingBarNorm.has(n)) return null;
+      if (!recovered.has(n)) {
+        recovered.set(n, {
+          nome: rawName.trim(),
+          sospeso: 0,
+          storico: [],
+          dettagli: []
+        });
+      }
+      return recovered.get(n);
+    };
+
+    // 1. Scansiona vendite a sospeso
+    salesSnap.docs.forEach(d => {
+      const s = d.data();
+      if (s.sospesoCliente) {
+        const entry = ensureEntry(s.sospesoCliente);
+        if (entry) {
+          entry.sospeso += (s.tot || 0);
+          entry.storico.push({
+            id: nid('st'),
+            t: s.t || Date.now(),
+            sNum: tn(s.s),
+            sId: s.s || null,
+            opn: s.opn || 'Recupero',
+            tipo: 'sospeso_cassa',
+            imp: s.tot || 0,
+            nota: 'Recuperato da vendite a sospeso',
+            items: s.items || []
+          });
+          entry.dettagli.push(`Vendita sospesa: +${eur(s.tot || 0)} (${dt(s.t)})`);
+        }
+      }
+    });
+
+    // 2. Scansiona audit per debiti manuali aggiunti
+    auditSnap.docs.forEach(d => {
+      const a = d.data();
+      if (a.az === 'Aggiunto debito' && a.ent) {
+        const entry = ensureEntry(a.ent);
+        if (entry) {
+          const match = String(a.det || '').match(/([\d.,]+)\s*€/);
+          const imp = match ? par(match[1]) : 0;
+          if (imp > 0) {
+            entry.sospeso += imp;
+            entry.storico.push({
+              id: nid('st'),
+              t: a.t || Date.now(),
+              sNum: 'Recupero',
+              sId: null,
+              opn: a.n || 'Recupero',
+              tipo: 'debito_manuale',
+              imp: imp,
+              nota: a.det || 'Recuperato da registro attività'
+            });
+            entry.dettagli.push(`Debito manuale: +${eur(imp)} (${dt(a.t)})`);
+          }
+        }
+      }
+    });
+
+    // 3. Sottrai eventuali incassi saldo registrati nei movimenti cassa
+    movSnap.docs.forEach(d => {
+      const m = d.data();
+      if (m.tipo === 'entrata' && m.motivo && m.motivo.toLowerCase().includes('incasso saldo/pagamento:')) {
+        const afterColon = m.motivo.split(':')[1] || '';
+        const cliName = afterColon.split('–')[0].trim();
+        const entry = ensureEntry(cliName);
+        if (entry) {
+          entry.sospeso -= (m.imp || 0);
+          entry.storico.push({
+            id: nid('st'),
+            movId: m.id,
+            t: m.t || Date.now(),
+            sNum: tn(m.s),
+            sId: m.s || null,
+            opn: m.opn || 'Recupero',
+            tipo: 'incasso_saldo',
+            imp: m.imp || 0,
+            nota: m.motivo
+          });
+          entry.dettagli.push(`Incasso saldo: −${eur(m.imp || 0)} (${dt(m.t)})`);
+        }
+      }
+    });
+
+    const list = Array.from(recovered.values());
+    if (list.length === 0) {
+      alert('Nessun cliente Bar eliminato trovato nello storico delle vendite o attività.');
+      return;
+    }
+
+    const body = E('div', {},
+      E('p', {class:'sm mu'}, 'Trovati i seguenti clienti Bar non più presenti in rubrica. Seleziona quali ripristinare:'),
+      ...list.map(item => E('div', {class:'cd'},
+        E('div', {class:'row', style:'border:0'},
+          E('b', {}, item.nome),
+          E('b', {class: item.sospeso > 0 ? 'neg' : 'pos'}, `Saldo ricostruito: ${eur(item.sospeso)}`)
+        ),
+        E('div', {class:'sm mu', style:'margin-bottom:8px'}, item.dettagli.join(' · ')),
+        E('button', {class:'b s', onclick: (e) => {
+          const newCli = {
+            id: nid('cli'),
+            nome: item.nome,
+            tel: '',
+            sospeso: item.sospeso,
+            storico: item.storico,
+            tipo: 'bar'
+          };
+          saveDoc('clienti', newCli);
+          log('Cliente Bar recuperato', item.nome, `Saldo ripristinato: ${eur(item.sospeso)}`);
+          e.target.disabled = true;
+          e.target.textContent = '✅ Ripristinato';
+          toast(`Cliente ${item.nome} ripristinato!`);
+        }}, '♻️ Ripristina questo cliente')
+      ))
+    );
+
+    modal('Recupero Clienti Bar dallo Storico', body, [['Chiudi', null, 'g']]);
+  } catch (e) {
+    err(e);
+  }
+}
+
 function clienti(m,s){
   const barClients = S.clienti.filter(x => x.tipo !== 'bet');
   const totDebiti=barClients.filter(x=>(x.sospeso||0)>0).reduce((a,x)=>a+(x.sospeso||0),0);
@@ -648,14 +802,15 @@ function clienti(m,s){
       )
     ),
     E('div',{class:'f',style:'margin-bottom:12px'},
-      E('button',{class:'b',style:'width:100%',onclick:()=>{
+      E('button',{class:'b',style:'flex:1',onclick:()=>{
         form('Nuovo Cliente Bar',[{l:'Nome e Cognome',k:'n'},{l:'Telefono (opzionale)',k:'t'}],v=>{
           if(!v.n || !v.n.trim()){alert('Nome obbligatorio');return false}
           const name = v.n.trim();
           const c={id:nid('cli'),nome:name,tel:v.t||'',sospeso:0,storico:[],tipo:'bar'};
           saveDoc('clienti', c);log('Nuovo cliente','cliente',name);toast('Cliente creato');
         })
-      }},'+ Nuovo Cliente')
+      }},'+ Nuovo Cliente'),
+      E('button',{class:'b g',style:'flex:1',onclick:recuperaClientiBarDaStorico},'🔍 Recupera Debiti da Storico')
     ),
     E('h3',{},'Registro Clienti Bar & Debiti')
   );
@@ -804,7 +959,7 @@ function clienti(m,s){
               msgConfirm = `⚠️ ATTENZIONE: Il cliente ${c.nome} ha un saldo aperto di ${eur(sosp)}!\nSei sicuro di volerlo eliminare comunque?`;
             }
             if(confirm(msgConfirm)){
-              await deleteCustomerCascade(c);
+              await deleteCustomerCascade(c, 'bar');
               scheduleRender();
             }
           }},'Elimina')
@@ -1078,22 +1233,8 @@ async function eliminaClienteBet(c){
     msgConfirm = `⚠️ ATTENZIONE: Il cliente ${c.nome} ha un saldo aperto di ${eur(st.saldoNetto)}!\nSei sicuro di volerlo eliminare comunque insieme a tutto il suo storico?`;
   }
   if (!confirm(msgConfirm)) return;
-  await deleteCustomerCascade(c);
+  await deleteCustomerCascade(c, 'bet');
   scheduleRender();
-}
-
-async function eliminaTuttiClientiBet(){
-  if (!confirm("ATTENZIONE: Sei sicuro di voler eliminare TUTTI i clienti scommesse e i relativi movimenti? L'operazione non è reversibile!")) return;
-  const betClients = S.clienti.filter(x => !x.tipo || x.tipo === 'bet');
-  for (const c of betClients) {
-    await removeDoc('clienti', c.id);
-  }
-  const allBetMovs = (S.bet_mov || []).filter(m => m.cliente && m.cliente.toUpperCase() !== 'CASSA');
-  for (const m of allBetMovs) {
-    await removeDoc('bet_mov', m.id);
-  }
-  log('Eliminati tutti i clienti scommesse', 'clienti_bet', 'Tutti i clienti scommesse ed i loro movimenti eliminati');
-  toast('Tutti i clienti scommesse e i relativi movimenti sono stati eliminati');
 }
 
 function modificaNomeClienteBet(c){
@@ -1321,8 +1462,7 @@ function betClientiView(m) {
     ),
 
     E('div', {class:'f', style:'margin-bottom:12px'},
-      E('button', {class:'b g sm', style:'flex:1;padding:8px;font-size:13px', onclick: apriModalNuovoClienteBet}, '+ Nuovo Cliente Scommesse'),
-      E('button', {class:'b r sm', style:'flex:1;padding:8px;font-size:13px', onclick: eliminaTuttiClientiBet}, '🗑️ Elimina tutti i clienti')
+      E('button', {class:'b g sm', style:'width:100%;padding:8px;font-size:13px', onclick: apriModalNuovoClienteBet}, '+ Nuovo Cliente Scommesse')
     )
   );
 
