@@ -1395,6 +1395,31 @@ function chiudiBet(){
   ]);
 }
 
+const canEditBetShift = () => me && ['danilo', 'davide'].includes(me.nome.trim().toLowerCase());
+
+function modificaTurnoBet(shift){
+  if (!canEditBetShift()) {
+    alert('Solo Danilo e Davide possono modificare il saldo di un turno chiuso.');
+    return;
+  }
+  const defaultReale = shift.reale != null ? (shift.reale / 100).toFixed(2).replace('.', ',') : '0,00';
+  form(`Modifica Saldo Contatto – Turno ${tnBet(shift.id)}`, [
+    {l:`Contante realmente contato (€) — Teorico: ${eur(shift.teo || 0)}`, k:'r', m:'decimal', v: defaultReale},
+    {l:'Nota / Motivazione della modifica', k:'n', v: shift.nota || ''}
+  ], v => {
+    const newReale = par(v.r);
+    if (newReale < 0) { alert('Inserisci un importo valido.'); return false; }
+    const oldReale = shift.reale || 0;
+    const newDiff = newReale - (shift.teo || 0);
+    shift.reale = newReale;
+    shift.diff = newDiff;
+    shift.nota = v.n ? v.n.trim() : '';
+    saveDoc('bet_ses', shift);
+    log('Modifica saldo chiusura scommesse', 'turno_bet ' + tnBet(shift.id), `Contato: ${eur(oldReale)} → ${eur(newReale)} (Diff: ${eur(newDiff)})`, 'bet');
+    toast(`Saldo Turno ${tnBet(shift.id)} aggiornato! Nuova differenza: ${eur(newDiff)}`);
+  }, 'Salva modifica');
+}
+  
 async function deleteBetSes(shiftId){
   if(!confirm(`Sei sicuro di voler eliminare il Turno #${tnBet(shiftId)} e tutti i suoi movimenti?`)) return;
   await removeDoc('bet_ses', shiftId);
@@ -1744,7 +1769,7 @@ function betStoricoView(m){
           E('div', {class:'sm mu', style:'margin-top:2px'}, `Aperto da ${shift.dan} · chiuso da ${shift.chn || '–'} il ${dt(shift.ch)}${shift.nota ? ' · Nota: ' + shift.nota : ''}`),
           E('div', {style:'margin-top:8px'},
             E('button', {class:'b g s', onclick: () => mostraOperazioniTurnoBet(shift)}, '📊 Report & Operazioni'),
-            E('button', {class:'b r s', style:'margin-left:8px', onclick: () => deleteBetSes(shift.id)}, '🗑️ Elimina')
+           canEditBetShift() ? E('button', {class:'b r s', style:'margin-left:8px', onclick: () => modificaTurnoBet(shift)}, '✏️ Modifica') : null
           )
         )
       );
